@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the tool uses
 [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Preserve unmanaged udev rules and existing modprobe backups, replace config
+  files atomically, and stop if restoring the original config fails.
+- Avoid driver reloads and radio cycles when reverting a minimal installation
+  or when no managed configuration exists.
+- Restrict interface lookup to the target PCI device. Report failed rebinds,
+  missing interfaces after recovery, incomplete prevention and failed udev
+  commands with nonzero exit status.
+
+### Added
+
+- Sandboxed regression tests for apply, check, heal and revert.
+
 ## [0.2.0] - 2026-10-08
 
 The first versioned release. Everything below was developed and tested on the

@@ -302,18 +302,12 @@ card_present() {
 # device owns, so it works for predictable names (wlp1s0, wlp3s0, ...) as
 # well as legacy ones (wlan0). It is not always wlan0 either: after a module
 # reload the old name is freed and the kernel picks the next free one, which
-# is how this card becomes wlan1. The wlan* glob is only a fallback for when
-# the card itself cannot be found.
+# is how this card becomes wlan1. Never fall back to another adapter when
+# this card vanishes or hasn't created its interface yet.
 wifi_iface() {
 	local bdf i
-	if bdf=$(card_bdf); then
-		for i in "/sys/bus/pci/devices/$bdf/net/"*; do
-			[ -e "$i" ] || continue
-			basename "$i"
-			return 0
-		done
-	fi
-	for i in /sys/class/net/wlan*; do
+	bdf=$(card_bdf) || return 1
+	for i in "/sys/bus/pci/devices/$bdf/net/"*; do
 		[ -e "$i" ] || continue
 		basename "$i"
 		return 0
@@ -496,21 +490,49 @@ modprobe_conf_contents() {
 	echo "softdep rtw89_pci pre: btusb"
 }
 
+# Only our generated first line identifies a managed file. Never follow a
+# symlink to decide whether to overwrite or remove a configuration file.
+managed() {
+	local header
+	[ ! -L "$1" ] && [ -f "$1" ] && IFS= read -r header <"$1" &&
+		[[ $header == "# $MARKER."* ]]
+}
+
+# Replace the directory entry, not the contents of a potentially shared inode.
+write_config() {
+	local dest="$1" generator="$2" contents tmp
+	contents=$("$generator") || die "cannot generate $dest"
+	tmp=$(mktemp "$dest.XXXXXX") || die "cannot stage $dest"
+	if ! printf '%s\n' "$contents" >"$tmp" || ! chmod 644 "$tmp" || ! mv -fT "$tmp" "$dest"; then
+		rm -f "$tmp"
+		die "cannot write $dest"
+	fi
+	grn "wrote $dest"
+}
+
 write_modprobe_conf() {
-	if [ "$DRY_RUN" -eq 1 ]; then
-		if [ -f "$MODPROBE_CONF" ] && ! grep -q "$MARKER" "$MODPROBE_CONF"; then
-			dry "back up $MODPROBE_CONF to $MODPROBE_BAK"
+	if [ -L "$MODPROBE_CONF" ] || { [ -e "$MODPROBE_CONF" ] && [ ! -f "$MODPROBE_CONF" ]; }; then
+		die "refusing to replace a link or special file: $MODPROBE_CONF"
+	fi
+	if ! managed "$MODPROBE_CONF"; then
+		if [ -e "$MODPROBE_BAK" ] || [ -L "$MODPROBE_BAK" ]; then
+			die "existing backup $MODPROBE_BAK; move it aside first"
 		fi
+		if [ -f "$MODPROBE_CONF" ]; then
+			if [ "$DRY_RUN" -eq 1 ]; then
+				dry "back up $MODPROBE_CONF to $MODPROBE_BAK"
+			else
+				ylw "backing up your existing $MODPROBE_CONF"
+				cp -a "$MODPROBE_CONF" "$MODPROBE_BAK"
+			fi
+		fi
+	fi
+	if [ "$DRY_RUN" -eq 1 ]; then
 		dry "write $MODPROBE_CONF:"
 		modprobe_conf_contents | sed 's/^/    /'
-		return 0
+	else
+		write_config "$MODPROBE_CONF" modprobe_conf_contents
 	fi
-	if [ -f "$MODPROBE_CONF" ] && ! grep -q "$MARKER" "$MODPROBE_CONF"; then
-		ylw "backing up your existing $MODPROBE_CONF"
-		cp -a "$MODPROBE_CONF" "$MODPROBE_BAK"
-	fi
-	modprobe_conf_contents >"$MODPROBE_CONF"
-	grn "wrote $MODPROBE_CONF"
 }
 
 # d3cold_allowed lives on the PCI device, so a modprobe option cannot reach
@@ -554,8 +576,7 @@ write_udev_rule() {
 		dry "write $UDEV_RULE:"
 		udev_rule_contents | sed 's/^/    /'
 	else
-		udev_rule_contents >"$UDEV_RULE"
-		grn "wrote $UDEV_RULE"
+		write_config "$UDEV_RULE" udev_rule_contents
 	fi
 
 	if [ -z "$card" ]; then
@@ -565,9 +586,9 @@ write_udev_rule() {
 	fi
 	pci_id=$(card_pci_id "$card" 2>/dev/null) || pci_id="${PCI_IDS[*]}"
 	parent=$(parent_bdf) || parent=""
-	echo "     card:   $card d3cold blocked, matched by PCI ID $pci_id"
+	echo "     card:   $card matched by PCI ID $pci_id"
 	if [ -n "$parent" ] && [ "$parent" != "$card" ]; then
-		echo "     parent: $parent d3cold blocked via the card's sysfs path"
+		echo "     parent: $parent targeted via the card's sysfs path"
 	fi
 	return 0
 }
@@ -588,8 +609,11 @@ apply_d3cold_now() {
 			continue
 		fi
 		[ -w "/sys/bus/pci/devices/$d/d3cold_allowed" ] || continue
-		echo 0 >"/sys/bus/pci/devices/$d/d3cold_allowed"
-		grn "d3cold_allowed=0 on $d"
+		if echo 0 >"/sys/bus/pci/devices/$d/d3cold_allowed"; then
+			grn "d3cold_allowed=0 on $d"
+		else
+			ylw "cannot block D3cold on $d (write failed)"
+		fi
 	done
 	return 0
 }
@@ -714,7 +738,7 @@ pci_power_cycle() {
 
 	load_modules
 	sleep 2
-	card_present || red "driver did not rebind after rescan"
+	card_present || die "driver did not rebind after rescan"
 }
 
 heal() {
@@ -739,6 +763,7 @@ heal() {
 
 	echo
 	report
+	wifi_iface >/dev/null || die "no interface on the RTL8852BE after recovery"
 }
 
 # Put D3cold back the way we found it. The udev rule is gone by the time this
@@ -779,20 +804,14 @@ restore_d3cold_allowed() {
 	return 0
 }
 
-remove_everything() {
-	remove_managed_conf || true
-	if [ -f "$UDEV_RULE" ]; then
-		if [ "$DRY_RUN" -eq 1 ]; then
-			dry "remove $UDEV_RULE"
-		else
-			rm -f "$UDEV_RULE"
-			ylw "removed $UDEV_RULE"
-		fi
-	fi
+# Finish direct sysfs changes even if the daemon is unavailable. Report the
+# failed reload afterwards instead of claiming the live rules are current.
+UDEV_ERROR=""
+reload_rules() {
 	if [ "$DRY_RUN" -eq 1 ]; then
 		dry "run: udevadm control --reload-rules"
-	else
-		udevadm control --reload-rules 2>/dev/null || true
+	elif ! udevadm control --reload-rules; then
+		UDEV_ERROR="could not reload udev rules; reboot or run udevadm control --reload-rules"
 	fi
 }
 
@@ -831,9 +850,9 @@ EOF
 # both modes, so only the modprobe conf tells them apart: a conf carrying our
 # marker means full mode was applied, a rule without one means minimal.
 installed_mode() {
-	if [ -f "$MODPROBE_CONF" ] && grep -q "$MARKER" "$MODPROBE_CONF"; then
+	if managed "$MODPROBE_CONF"; then
 		echo full
-	elif [ -f "$UDEV_RULE" ] && grep -q "$MARKER" "$UDEV_RULE"; then
+	elif managed "$UDEV_RULE"; then
 		echo minimal
 	else
 		echo none
@@ -844,17 +863,21 @@ installed_mode() {
 # user's own file if we took one. Shared by --minimal, which must not leave
 # full-mode options behind, and by --revert.
 remove_managed_conf() {
-	if [ -f "$MODPROBE_CONF" ] && grep -q "$MARKER" "$MODPROBE_CONF"; then
+	if managed "$MODPROBE_CONF"; then
+		if [ -L "$MODPROBE_BAK" ] || { [ -e "$MODPROBE_BAK" ] && [ ! -f "$MODPROBE_BAK" ]; }; then
+			die "cannot restore unsafe backup $MODPROBE_BAK"
+		fi
 		if [ "$DRY_RUN" -eq 1 ]; then
 			dry "remove $MODPROBE_CONF"
 			[ -f "$MODPROBE_BAK" ] && dry "restore $MODPROBE_BAK to $MODPROBE_CONF"
 			return 0
 		fi
-		rm -f "$MODPROBE_CONF"
-		ylw "removed $MODPROBE_CONF"
 		if [ -f "$MODPROBE_BAK" ]; then
-			mv "$MODPROBE_BAK" "$MODPROBE_CONF"
+			mv -fT "$MODPROBE_BAK" "$MODPROBE_CONF" || die "cannot restore $MODPROBE_BAK"
 			grn "restored your original $MODPROBE_CONF"
+		else
+			rm -f "$MODPROBE_CONF" || die "cannot remove $MODPROBE_CONF"
+			ylw "removed $MODPROBE_CONF"
 		fi
 		return 0
 	fi
@@ -932,17 +955,35 @@ revert)
 	else
 		warn_ssh "--revert"
 		need_root "$@"
+	fi
+	if ! managed "$UDEV_RULE" && ! managed "$MODPROBE_CONF"; then
+		echo "no managed files, nothing to revert"
+		exit 0
+	fi
+	if [ "$DRY_RUN" -eq 0 ]; then
 		ensure_deps
 	fi
-	remove_everything
-	restore_d3cold_allowed
-	reload
-	cycle_radio
+	if remove_managed_conf; then
+		# If rule removal fails, a retry will see only a minimal install.
+		reload
+		cycle_radio
+	fi
+	if managed "$UDEV_RULE"; then
+		if [ "$DRY_RUN" -eq 1 ]; then
+			dry "remove $UDEV_RULE"
+		else
+			rm -f "$UDEV_RULE"
+			ylw "removed $UDEV_RULE"
+		fi
+		reload_rules
+		restore_d3cold_allowed
+	fi
 	echo
 	if [ "$DRY_RUN" -eq 1 ]; then
 		echo "current state (nothing was changed):"
 	fi
 	report
+	[ -z "$UDEV_ERROR" ] || die "$UDEV_ERROR"
 	exit 0
 	;;
 apply)
@@ -952,6 +993,9 @@ apply)
 		warn_ssh "--apply"
 		need_root "$@"
 		ensure_deps
+	fi
+	if { [ -e "$UDEV_RULE" ] || [ -L "$UDEV_RULE" ]; } && ! managed "$UDEV_RULE"; then
+		die "refusing to overwrite unmanaged $UDEV_RULE; move it aside first"
 	fi
 	if [ "$MINIMAL" -eq 1 ]; then
 		echo "applying rtw89 fix (mode: minimal - D3cold block only)"
@@ -970,17 +1014,17 @@ apply)
 		reload
 	fi
 	write_udev_rule
+	reload_rules
 	if [ "$DRY_RUN" -eq 1 ]; then
-		dry "run: udevadm control --reload-rules"
 		for id in "${PCI_IDS[@]}"; do
 			dry "run: udevadm trigger --subsystem-match=pci --attr-match=vendor=0x${id%%:*} --attr-match=device=0x${id##*:}"
 		done
-	else
-		udevadm control --reload-rules 2>/dev/null || true
+	elif [ -z "$UDEV_ERROR" ]; then
 		for id in "${PCI_IDS[@]}"; do
 			udevadm trigger --subsystem-match=pci \
 				--attr-match="vendor=0x${id%%:*}" \
-				--attr-match="device=0x${id##*:}" 2>/dev/null || true
+				--attr-match="device=0x${id##*:}" ||
+				UDEV_ERROR="udev trigger failed for $id; check the rules and retry"
 		done
 	fi
 	apply_d3cold_now || true
@@ -992,6 +1036,7 @@ apply)
 		exit 0
 	fi
 	report
+	[ -z "$UDEV_ERROR" ] || die "$UDEV_ERROR"
 	echo
 	bdf=$(card_bdf || echo "")
 	if [ -z "$bdf" ]; then
@@ -1019,14 +1064,14 @@ apply)
 				grn "prevention is active (minimal): D3cold blocked."
 				grn "If it still dies, run: sudo $0 --heal"
 			else
-				red "prevention incomplete (d3cold_card=$d3 d3cold_parent=$pd3). Reboot, then --check."
+				die "prevention incomplete (d3cold_card=$d3 d3cold_parent=$pd3). Reboot, then --check."
 			fi
 		elif [ "$d3" = "0" ] && [ "$parent_ok" -eq 1 ] &&
 			[ "$ps" = "Y" ] && [ "$l1ss" = "Y" ] && [ "$clkreq" = "Y" ]; then
 			grn "prevention is active: D3cold blocked, low power mode off."
 			grn "If it still dies, run: sudo $0 --heal"
 		else
-			red "prevention incomplete (d3cold_card=$d3 d3cold_parent=$pd3 ps=$ps l1ss=$l1ss clkreq=$clkreq). Reboot, then --check."
+			die "prevention incomplete (d3cold_card=$d3 d3cold_parent=$pd3 ps=$ps l1ss=$l1ss clkreq=$clkreq). Reboot, then --check."
 		fi
 	fi
 	;;

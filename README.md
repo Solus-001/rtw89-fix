@@ -68,11 +68,15 @@ from inside:
 1. Blocks D3cold again (it is per-boot state, so this has to be re-applied)
 2. Cycles the radio — enough if the card is only stuck in low-power mode
 3. If that fails: removes the card from the PCI bus and rescans, forcing the
-   kernel to re-probe it from a cold bus — the reboot-equivalent that doesn't
-   cost you your session. This also works when the card has vanished from the
-   bus entirely; if it does not come back, the script says so instead of
-   quietly giving up.
-4. Reconnects via NetworkManager when available
+   kernel to probe it again. If the card has already vanished, it skips the
+   removal and tries a rescan. This can drop SSH sessions.
+4. Asks NetworkManager to reconnect the card's own interface when available.
+   A second adapter cannot stand in for the missing RTL8852BE. The radio
+   cycle itself still affects all Wi-Fi adapters.
+
+`--heal` exits nonzero if the card stays absent, the driver fails to rebind,
+or no interface returns. A recovered interface does not guarantee association
+with an access point.
 
 **Status** (`rtw89-fix --check`): no changes, no root needed. Prints the
 distro, the card's PCI address and bound driver, the interface and link state,
@@ -81,9 +85,15 @@ every driver parameter this tool sets (`disable_ps_mode`, `disable_aspm_l1ss`,
 parent's PCI address and class, the topology chain from the card upwards, and
 which mode the installed files correspond to.
 
-**Undo** (`rtw89-fix --revert`): removes every file the script created, restores
-any backed-up modprobe conf, and puts `d3cold_allowed` back to 1 on the card
-and the parent.
+**Undo** (`rtw89-fix --revert`): removes only files with the tool's management
+header. Removing the rule sets `d3cold_allowed` back to 1 on the card and
+parent. Removing the modprobe config restores any backup and reloads the
+driver. Reverting a minimal install does not cycle the radio.
+
+Apply stops rather than overwrite an unrelated udev rule or an existing
+backup. If it reports a conflict, inspect the named files before moving them
+aside. Incomplete live settings or failed udev commands return a nonzero exit
+status; files may already be installed. Use `--check` to inspect the result.
 
 ## Modes: `full` and `--minimal`
 
@@ -145,6 +155,13 @@ session — answer `y` to continue, or run it locally.
 
 Requirements: `bash`, `kmod`, and `udev` — all present by default on the
 supported distros.
+
+### Development checks
+
+Run `bash -n rtw89-fix`, `shellcheck rtw89-fix` and `python3 tests/regression.py`.
+The tests require Python 3.10+, Bubblewrap (`bwrap`) and user namespaces.
+They run the script with temporary `/etc` and `/sys` trees and stubbed system
+tools. Do not use `sudo` or run `--heal` on working hardware to test changes.
 
 ## Tested on
 

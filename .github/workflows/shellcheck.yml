@@ -1,8 +1,6 @@
 name: ShellCheck
 
-# The tool is a single Bash script, so the entire test suite is: does it
-# parse, and is it free of ShellCheck findings. Both run on every push and
-# every pull request.
+# Check shell syntax and exercise mutating paths against disposable fixtures.
 on:
   push:
   pull_request:
@@ -31,3 +29,11 @@ jobs:
 
       - name: help still works
         run: ./rtw89-fix --help
+
+      - name: Sandbox regression tests
+        run: |
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap
+          fi
+          python3 tests/regression.py
