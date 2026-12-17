@@ -1,7 +1,15 @@
 # rtw89-fix
 
-A small Bash tool that stops the **Realtek RTL8852BE** WiFi card from dying on
-Linux — and brings it back **without a reboot** when it already has.
+`rtw89-fix` is a Bash tool for Linux laptops where the **Realtek RTL8852BE**
+disappears after suspend or idle. It blocks D3cold, a PCI power state the card
+can get stuck in. If the card has already disappeared, `--heal` can sometimes
+bring it back without a reboot.
+
+**Start with `--check`.** Running `rtw89-fix` without arguments applies the
+full fix and can disconnect Wi-Fi.
+
+[Install or update](#install-or-update) · [Check the result](#check-the-result) ·
+[Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
 
 ## The card
 
@@ -14,7 +22,7 @@ Linux — and brings it back **without a reboot** when it already has.
 
 ## Is this your problem?
 
-The card has to actually be an RTL8852BE:
+Check the PCI ID while the card is visible:
 
 ```bash
 lspci -nn | grep -i realtek
@@ -26,24 +34,86 @@ You are looking for a line containing **`[10ec:b852]`** or **`[10ec:b85b]`**:
 01:00.0 Network controller [0280]: Realtek Semiconductor Co., Ltd. RTL8852BE PCIe 802.11ax Wireless Network Controller [1T1R] [10ec:b85b]
 ```
 
-Anything else means this tool is not for you. Other rtw89 cards (RTL8852AE
-`10ec:8852`, RTL8852CE `10ec:c852`, …) fail in a similar way, but the script
-matches the RTL8852BE PCI IDs and `rtw89_8852be` driver; both are variables
-near the top of the file if you want to adapt it.
+If you see a different Realtek model, such as the RTL8852AE (`10ec:8852`) or
+RTL8852CE (`10ec:c852`), this tool isn't for that card. If no card appears,
+confirm the ID after a reboot or from an earlier log before trying recovery.
 
-If the ID matches and the Wi-Fi randomly disappears, this is what it looks like
-from inside:
+Typical symptoms include a missing interface in `ip link`, a card that stays
+`DOWN` after resume, or Wi-Fi that returns only after a reboot. Reloading the
+driver alone may not help if the card is stuck in D3cold.
 
-- The interface is gone from `ip link` (or shows `state DOWN` and never comes
-  back), often only after suspend/resume or an idle period.
-- Reloading the driver does **not** help: `modprobe -r rtw89_8852be &&
-  modprobe rtw89_8852be` looks like it should, and does nothing.
-- A reboot always fixes it, until the next time.
-- `dmesg` is often surprisingly quiet about it — the failure is below the
-  driver, so there may be nothing at all in the log. When there *is* something,
-  it tends to be around the resume: PCIe AER or link errors from the root port
-  (`pcieport 0000:00:02.2: AER: ...`), a firmware load or probe failure, or an
-  `rtw89` timeout. Exact wording varies by kernel; paste whatever is there.
+## Install or update
+
+### First install
+
+```bash
+git clone https://github.com/Solus-001/rtw89-fix.git
+cd rtw89-fix
+install -Dm755 rtw89-fix ~/.local/bin/rtw89-fix
+~/.local/bin/rtw89-fix --check
+```
+
+The examples below assume `~/.local/bin` is on your `PATH`. Run
+`command -v rtw89-fix` to see which copy your shell uses. You can also run
+`./rtw89-fix --check` directly from the repository.
+
+### Update an existing install
+
+From the directory you cloned, on the `main` branch:
+
+```bash
+git pull --ff-only && install -Dm755 rtw89-fix ~/.local/bin/rtw89-fix
+~/.local/bin/rtw89-fix --check
+```
+
+Pulling alone updates the repository, not the installed copy. Installing the
+script doesn't reload the driver or rewrite your settings. If you installed
+elsewhere, use that path instead.
+
+### Choose an action
+
+Preview changes without root or a Wi-Fi interruption:
+
+```bash
+rtw89-fix --apply --dry-run
+rtw89-fix --minimal --dry-run
+rtw89-fix --revert --dry-run
+```
+
+Any status report in a preview shows the **current** state, not a prediction.
+`--heal` has no dry run.
+
+| Goal | Run one command |
+|---|---|
+| Inspect the card without changing anything | `rtw89-fix --check` |
+| Block D3cold and apply driver options | `rtw89-fix --apply` |
+| Block D3cold only, or switch from full to minimal | `rtw89-fix --minimal` |
+| Try to recover a missing or stuck card now | `rtw89-fix --heal` |
+| Undo the managed configuration | `rtw89-fix --revert` |
+| Show usage or version | `rtw89-fix --help` or `rtw89-fix --version` |
+
+Run commands that change settings one at a time, preferably from a local
+terminal. The script requests `sudo` when needed. If it detects SSH, it asks
+for confirmation on an interactive terminal but only warns in non-interactive
+sessions. A driver reload or radio cycle can drop your connection.
+
+## Check the result
+
+Run `rtw89-fix --check` after applying the fix and again after a reboot.
+The `mode` line describes the installed files. Check the live values separately:
+
+| Field | What to look for |
+|---|---|
+| `PCI device` | The card's address and either supported PCI ID |
+| `driver` and `interface` | A bound driver and an interface belonging to this card, such as `wlp1s0` or `wlan0` |
+| `d3cold card` | `0` in both modes |
+| `d3cold parent` | `0` if the parent exposes this setting. `n/a` means the parent or its setting wasn't available. |
+| `disable_ps_mode`, `disable_aspm_l1ss`, `disable_clkreq` | All `Y` in full mode. Minimal mode doesn't set these options. |
+| `link` | With `iw` installed, `Connected to …` means the interface is associated with an access point. |
+
+`--check` reports what it finds. It can exit successfully even when the card
+is missing. Likewise, `--apply` can install the files while the card is absent.
+Check the live values once the card returns.
 
 ## What it does
 
@@ -58,12 +128,11 @@ from inside:
 - Writes `/etc/modprobe.d/rtw89.conf` **in full mode only** (see below):
   - `disable_ps_mode=1` — keeps the firmware out of LPS low-power mode
   - `disable_aspm_l1ss=1`, `disable_clkreq=1` — keeps the PCIe link out of L1ss
-  - `softdep … pre: btusb` — loads after Bluetooth firmware upload so the
-    shared RF frontend doesn't race (your existing conf is backed up first)
+  - `softdep … pre: btusb` asks `modprobe` to load `btusb` before the Wi-Fi driver
 - Applies the D3cold block immediately, so it's active before your next
   suspend rather than after your next reboot
 
-**Recovery** (`rtw89-fix --heal`), when the card is already dead:
+**Recovery** (`rtw89-fix --heal`) is for a missing or unresponsive card:
 
 1. Blocks D3cold again (it is per-boot state, so this has to be re-applied)
 2. Cycles the radio — enough if the card is only stuck in low-power mode
@@ -78,22 +147,29 @@ from inside:
 or no interface returns. A recovered interface does not guarantee association
 with an access point.
 
-**Status** (`rtw89-fix --check`): no changes, no root needed. Prints the
-distro, the card's PCI address and bound driver, the interface and link state,
-every driver parameter this tool sets (`disable_ps_mode`, `disable_aspm_l1ss`,
-`disable_clkreq`), `d3cold_allowed` for the card **and** its parent, the
-parent's PCI address and class, the topology chain from the card upwards, and
-which mode the installed files correspond to.
+### Backups and undo
 
-**Undo** (`rtw89-fix --revert`): removes only files with the tool's management
-header. Removing the rule sets `d3cold_allowed` back to 1 on the card and
-parent. Removing the modprobe config restores any backup and reloads the
-driver. Reverting a minimal install does not cycle the radio.
+Full mode saves an existing, unmanaged `/etc/modprobe.d/rtw89.conf` as
+`/etc/modprobe.d/rtw89.conf.rtw89-fix.bak` before replacing it. Reapplying
+full mode keeps that backup. The script writes each new configuration file
+to a temporary file before replacing the destination.
 
-Apply stops rather than overwrite an unrelated udev rule or an existing
-backup. If it reports a conflict, inspect the named files before moving them
-aside. Incomplete live settings or failed udev commands return a nonzero exit
-status; files may already be installed. Use `--check` to inspect the result.
+Apply stops if it finds an unmanaged udev rule at that path or if making a
+backup would overwrite an old one. Inspect the files named in the error
+before moving anything. The script treats files whose first line starts with
+`# Managed by rtw89-fix.` as its own. It can overwrite edits under that header.
+
+- Switching to `--minimal` restores the original modprobe file if available,
+  otherwise removes the managed one. It reloads the driver when dropping
+  full-mode options and keeps the D3cold rule.
+- `--revert` removes the managed rule and tries to set `d3cold_allowed` to `1`
+  on the card and parent. It doesn't save or restore earlier custom values.
+  Reverting full mode also restores the modprobe backup if present, reloads
+  the driver and cycles the radio when possible.
+- Reverting minimal mode skips the driver reload and radio cycle. If neither
+  file is managed, `--revert` leaves the configuration and hardware alone.
+
+`--revert` does not uninstall the script.
 
 ## Modes: `full` and `--minimal`
 
@@ -104,64 +180,30 @@ status; files may already be installed. Use `--check` to inspect the result.
 | `disable_aspm_l1ss`, `disable_clkreq` | yes | no |
 | `softdep … pre: btusb` | yes | no |
 
-```bash
-rtw89-fix --minimal      # same as: rtw89-fix --apply --minimal
-```
+`rtw89-fix --minimal` is shorthand for `rtw89-fix --apply --minimal`.
 
-**Blocking D3cold is the core fix.** It is the one measure this tool is built
-around: D3cold is the state that kills this card, and blocking it is what makes
-the difference. The three driver-level settings — `disable_ps_mode`, the
-L1ss/clkreq pair, and the `btusb` softdep — are extra measures that a lot of
-workarounds use together with the D3cold block. They are **not individually
-verified** here: nobody has isolated which of them, if any, does anything on
-its own, and on the author's machine they were applied as a set. They also
-carry the battery cost (below) and, like any driver parameter, can cause
-problems on hardware where they are not needed. If `--apply` makes things
-worse, or you only want the one measure you are confident in, use `--minimal`.
+Both modes block D3cold. The author tested the full-mode options together,
+so their individual effects are unknown. If full mode makes things worse,
+try `--minimal` and compare the results after suspend.
 
-`--check` tells you which mode is installed: a modprobe conf carrying the
-rtw89-fix marker means full mode, the udev rule without one means minimal.
+## Development checks
 
-### See it before you do it
+[GitHub Actions](.github/workflows/shellcheck.yml) runs the syntax check,
+ShellCheck, a help command and the [sandbox tests](tests/regression.py) on
+pushes and pull requests. To run the same checks locally:
 
 ```bash
-rtw89-fix --apply --dry-run      # or --revert --dry-run
+bash -n rtw89-fix
+shellcheck rtw89-fix
+./rtw89-fix --help
+python3 tests/regression.py
 ```
 
-Prints every file that would be written or removed (with the full contents of
-the two config files), every `sysfs` value that would change, and the module
-reload, radio cycle and `udevadm` calls it would make — then changes nothing.
-No root needed.
-
-## Install & usage
-
-```bash
-git clone https://github.com/Solus-001/rtw89-fix.git
-cd rtw89-fix
-install -Dm755 rtw89-fix ~/.local/bin/rtw89-fix   # or /usr/local/bin
-
-rtw89-fix            # apply prevention (asks for sudo; safe to re-run)
-rtw89-fix --minimal  # apply prevention, D3cold block only
-rtw89-fix --heal     # recover a dead card right now
-rtw89-fix --check    # show status, no changes
-rtw89-fix --revert   # remove everything it created
-rtw89-fix --help
-```
-
-`--apply`, `--revert` and `--heal` need root (the script re-execs itself under
-`sudo`). If you are connected over SSH, they say so first and ask before going
-ahead, because reloading the driver can drop the Wi-Fi link carrying the
-session — answer `y` to continue, or run it locally.
-
-Requirements: `bash`, `kmod`, and `udev` — all present by default on the
-supported distros.
-
-### Development checks
-
-Run `bash -n rtw89-fix`, `shellcheck rtw89-fix` and `python3 tests/regression.py`.
-The tests require Python 3.10+, Bubblewrap (`bwrap`) and user namespaces.
-They run the script with temporary `/etc` and `/sys` trees and stubbed system
-tools. Do not use `sudo` or run `--heal` on working hardware to test changes.
+The sandbox tests require Python 3.10+, Bubblewrap (`bwrap`) and user namespaces.
+They use temporary `/etc` and `/sys` trees and stand-ins for system commands.
+They cover both PCI IDs, backup and restore failures, missing cards, unrelated
+adapters, failed driver rebinds and udev errors. They cannot confirm recovery
+on a physically stuck card. Don't run `--heal` on working hardware as a test.
 
 ## Tested on
 
@@ -169,81 +211,58 @@ tools. Do not use `sudo` or run `--heal` on working hardware to test changes.
 |---|---|---|---|---|
 | HP 15-fc0000ni | AMD Ryzen 7 7730U | Arch Linux (CachyOS kernel) | 7.2.9-1-cachyos | author's machine; Wi-Fi over iwd/NetworkManager |
 
-That is the whole list: this has been tested on one laptop. Everything else in
-this README is written from that one machine and the kernel sources.
-
-**Your machine is probably not in the table.** If it works there, please open
-an issue using the [bug report template](.github/ISSUE_TEMPLATE/bug-report.md)
-and say what you have — even "it works" is useful, and the template makes the
-information to collect obvious.
-
-The udev rule was confirmed firing at boot on the author's machine: after a
-reboot with the new rule installed, `--check` reported `d3cold card: 0` and
-`d3cold parent: 0`, with the rule file predating the boot. Since
-`d3cold_allowed` resets to `1` at every enumeration, those values can only have
-come from udev — so the `RUN` line that reaches the parent does work. Run
-`--check` after a reboot on your own machine to confirm the same there.
+On that laptop, the udev rule was installed before reboot. After boot,
+`--check` showed `0` for both the card and its parent. This confirms the
+block was in place on that machine. It doesn't establish that `--heal` can
+recover a card on every laptop.
 
 ## Supported distros
 
-The distro is detected from `/etc/os-release` (`ID` + `ID_LIKE`, so derivatives
-are covered):
+The script runs under Bash and uses `modprobe` (kmod) and `udevadm` (udev).
+It reads `ID` and `ID_LIKE` from `/etc/os-release` to choose a package manager:
 
 - **Arch-based** — Arch, Manjaro, EndeavourOS, … (uses `pacman`)
 - **Fedora-based** — Fedora, RHEL, CentOS, Rocky, Alma, … (uses `dnf`)
 - **Ubuntu/Debian-based** — Ubuntu, Debian, Linux Mint, Pop!\_OS, … (uses `apt`)
 - **openSUSE-based** — openSUSE Leap/Tumbleweed/MicroOS, SLES (uses `zypper`)
 
-If a required tool (`modprobe`, `udevadm`) is missing, the script names the
-exact package for your distro and offers to install it. `iw` and
-NetworkManager are optional — on iwd or systemd-networkd setups the affected
-steps are skipped with a note instead of failing.
+If a required tool is missing, the script suggests packages and offers to
+install them in an interactive terminal. `iw` and NetworkManager are optional.
+Without NetworkManager, recovery can cycle the radio with `rfkill`. You may
+need to reconnect manually.
 
 ## Battery life
 
-This is a trade, stated plainly:
-
-- **Blocking D3cold** means the card is never put into its deepest power state.
-  A card that is powered down can suspend the radios and the whole PCIe link;
-  a card that is blocked from D3cold stays powered, drawing more when idle.
-- **Disabling L1ss** (`--apply`, not `--minimal`) means the PCIe link between
-  the card and its parent does not enter its low-power substates either.
-
-Both generally cost idle battery on a laptop; how much depends on the machine,
-the kernel and how you use it. If it matters, measure before and after on your
-own hardware rather than trusting a number from someone else — no figure here
-is quoted because none has been measured in a controlled way.
-
-If battery life is more important than a stable card, `--minimal` at least
-gives back the L1ss part.
+Blocking D3cold can increase idle power use. Full mode also disables PCIe L1
+substates. If battery life suffers, compare `--minimal` with full mode on your
+own laptop. The project has no controlled battery measurements.
 
 ## Troubleshooting
 
-### The card still dies after applying
+### Apply or revert reported an error
 
-Work through these in order; each one rules out a different cause:
+`--apply` exits nonzero if it detects incomplete live settings on a present
+card or if a udev reload or trigger fails. `--revert` also reports failed
+restores and rule reloads. Earlier changes may still be in place. Run
+`rtw89-fix --check` before retrying. If udev couldn't reload its rules, the
+files on disk may differ from the rules in memory. Resolve the reported error
+and reload the rules or reboot. If restoring the modprobe backup failed, keep
+both files and check their paths and permissions before trying again.
 
-1. **`rtw89-fix --check`.** Is `d3cold card: 0` and `d3cold parent: 0`?
-   If either is `1`, the block is not in effect — reboot and check again,
-   since the values are set at boot by the udev rule. If the parent line says
-   `n/a`, the card was not on the bus when you checked.
-2. **Check you really have the card.** `lspci -nn | grep -i realtek` must show
-   `[10ec:b852]` or `[10ec:b85b]`.
-3. **Was a full or minimal apply installed?** `rtw89-fix --check` prints the
-   mode. If a full apply is installed, try `--apply --minimal` to remove the
-   driver parameters — they are the unverified part, and if one of them is
-   fighting your firmware, minimal mode is the way to find out. Conversely, if
-   full-mode options still read `N` after a reboot, your distro may bundle
-   `rtw89` into the initramfs (rebuild it with `dracut`, `mkinitcpio`, or
-   `update-initramfs`, then reboot).
-4. **Does `--heal` bring it back?** If yes, you have a recovery path and the
-   card is dying, not permanently dead: `sudo rtw89-fix --heal` until you
-   need a reboot. If it dies again, the prevention is not covering the case.
-   Note that on some laptops where ACPI cuts power to the M.2 slot completely
-   during suspend, a PCI remove/rescan cannot re-energize the slot — only
-   blocking D3cold beforehand prevents the loss.
-5. **Suspend or something else?** Note what precedes it. Some machines only
-   die on suspend/resume, some only on long idle, some when a dock is attached.
+### The card still disappears
+
+1. Compare `--check` with [the expected values](#check-the-result). If either
+   D3cold value is `1`, reboot and check again. If the parent shows `n/a`,
+   look at `PCI device` and `topology` before concluding the card is absent.
+2. If full-mode options still read `N` after reboot, check whether your distro
+   bundles `rtw89` in the initramfs. You may need to rebuild it with your
+   distro's tool (`dracut`, `mkinitcpio` or `update-initramfs`) and reboot.
+3. If the card is stuck, capture the logs below before trying `rtw89-fix --heal`
+   locally. If firmware has cut power to the slot, a PCI rescan may not bring
+   it back. A reboot may be necessary.
+4. If the interface returns but the link stays down, reconnect using your
+   network manager. Note whether the failure followed suspend, idle time or a
+   dock change.
 
 ### What to attach to a bug report
 
@@ -257,24 +276,17 @@ uname -r
 sudo journalctl -k -b | grep -iE 'rtw89|8852|pci|d3cold|firmware|mac80211' | tail -50
 ```
 
-Copy the journal lines **while the card is dead**, or from the boot where it
-died — `dmesg` is gone after a reboot. The topology block in `--check` output
-matters too: it says whether the card hangs off a PCIe root port or a bridge,
-which changes what needs blocking.
+Collect logs while the card is missing or from the boot where it failed.
+Keep the PCI topology in the report so others can see whether the card sits
+behind a root port or a bridge. Redact access point addresses and other
+identifying details before posting.
 
 ## ⚠️ Use at your own risk
 
-**This tool modifies system configuration and pokes hardware power
-management directly.** It writes to `/etc/modprobe.d/` and
-`/etc/udev/rules.d/`, unloads kernel modules, and — during `--heal` —
-**removes a device from your PCI bus and rescans the whole bus**.
-
-It is provided **as is, with no warranty of any kind**. By running it you
-accept full responsibility for anything that happens: instability, data
-loss, hardware damage, or a card that still dies. It has been tested on the
-author's machine only. Read the script before running it (it's short and
-heavily commented), use `--check` to look before you touch, `--dry-run` to see
-exactly what a run would do, and `--revert` if you want out.
+This tool writes to `/etc/modprobe.d/` and `/etc/udev/rules.d/` and can unload
+kernel modules. If cycling the radio doesn't help, `--heal` can remove the
+card from the PCI bus and rescan the entire bus. Review the [script](rtw89-fix)
+before running it as root. The software comes without warranty.
 
 ## License
 
